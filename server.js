@@ -10,7 +10,7 @@ const PORT = process.env.PORT || 5000;
 app.use(cors());
 app.use(express.json());
 
-// Almacenar tokens de dispositivos registrados
+// Almacenar tokens en memoria (NOTA: Se borrará al reiniciar Render. Usar DB en producción)
 let deviceTokens = new Set();
 
 // Ruta para registrar un dispositivo
@@ -56,54 +56,71 @@ app.post('/api/send-notification', async (req, res) => {
   console.log(`Título: ${title}`);
   console.log(`Mensaje: ${body}\n`);
 
+  // Convertir Set a Array
+  const tokensArray = Array.from(deviceTokens);
   const messages = [];
   const failedTokens = [];
 
   // Preparar mensajes para Expo Push
-  for (const token of deviceTokens) {
+  tokensArray.forEach(token => {
     messages.push({
       to: token,
       sound: 'default',
       title: title,
       body: body,
-      data: {
-        timestamp: new Date().toISOString(),
-      },
-      badge: 1,
+      data: { timestamp: new Date().toISOString() },
       priority: 'high',
     });
-  }
+  });
+
+  // Función para dividir en chunks de 100 (Límite de Expo)
+  const chunkArray = (array, size) => {
+    const result = [];
+    for (let i = 0; i < array.length; i += size) {
+      result.push(array.slice(i, i + size));
+    }
+    return result;
+  };
+
+  const chunks = chunkArray(messages, 100);
 
   try {
-    // Enviar a Expo Push API
-    const response = await axios.post('https://exp.host/--/api/v2/push/send', messages, {
-      headers: {
-        'Accept': 'application/json',
-        'Accept-Encoding': 'gzip, deflate',
-        'Content-Type': 'application/json',
-      },
-      timeout: 30000,
-    });
-
-    console.log('✅ Respuesta de Expo Push API:');
-    console.log(JSON.stringify(response.data, null, 2));
-
-    // Procesar respuestas
-    if (response.data && Array.isArray(response.data)) {
-      response.data.forEach((result, index) => {
-        if (result.status === 'error') {
-          failedTokens.push({
-            token: Array.from(deviceTokens)[index],
-            error: result.message,
-          });
-        }
+    // Enviar cada chunk a Expo Push API
+    for (const chunk of chunks) {
+      const response = await axios.post('https://exp.host/--/api/v2/push/send', chunk, {
+        headers: {
+          'Accept': 'application/json',
+          'Accept-Encoding': 'gzip, deflate',
+          'Content-Type': 'application/json',
+        },
+        timeout: 30000,
       });
+
+      console.log('✅ Respuesta de Expo Push API recibida.');
+
+      // CORRECCIÓN: Acceder a response.data.data (Estructura de Expo)
+      if (response.data && response.data.data && Array.isArray(response.data.data)) {
+        response.data.data.forEach((result, index) => {
+          if (result.status === 'error') {
+            // Identificar qué token falló en este chunk
+            const failedToken = chunk[index].to;
+            console.log(`⚠️ Error en token: ${failedToken} - ${result.message}`);
+            failedTokens.push({
+              token: failedToken,
+              error: result.message,
+            });
+          }
+        });
+      }
     }
 
-    // Remover tokens inválidos
-    failedTokens.forEach(({ token }) => {
-      deviceTokens.delete(token);
-    });
+    // Remover tokens inválidos de la memoria
+    if (failedTokens.length > 0) {
+      console.log(`🧹 Eliminando ${failedTokens.length} tokens inválidos...`);
+      failedTokens.forEach(({ token }) => {
+        deviceTokens.delete(token);
+      });
+    }
 
     res.json({
       success: true,
@@ -142,9 +159,4 @@ app.get('/api/health', (req, res) => {
 app.listen(PORT, () => {
   console.log(`\n🚀 Servidor Maximus Gym Backend iniciado en puerto ${PORT}`);
   console.log(`📍 URL: http://localhost:${PORT}`);
-  console.log(`\n✅ Endpoints disponibles:`);
-  console.log(`   POST /api/register-device - Registrar dispositivo`);
-  console.log(`   POST /api/send-notification - Enviar notificación`);
-  console.log(`   GET /api/stats - Ver estadísticas`);
-  console.log(`   GET /api/health - Estado del servidor\n`);
 });
