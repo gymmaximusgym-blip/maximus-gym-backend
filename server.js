@@ -1,6 +1,7 @@
 const express = require('express');
 const cors = require('cors');
 const axios = require('axios');
+const mongoose = require('mongoose'); // NUEVO: Importamos Mongoose
 require('dotenv').config();
 
 const app = express();
@@ -10,153 +11,96 @@ const PORT = process.env.PORT || 5000;
 app.use(cors());
 app.use(express.json());
 
-// Almacenar tokens en memoria (NOTA: Se borrará al reiniciar Render. Usar DB en producción)
-let deviceTokens = new Set();
+// --- NUEVO: CONEXIÓN A MONGODB ---
+console.log('🔄 Intentando conectar a MongoDB...');
+mongoose.connect(process.env.MONGO_URI)
+  .then(() => console.log('✅ MongoDB Conectado Exitosamente'))
+  .catch(err => console.error('❌ Error conectando a MongoDB:', err));
+
+// NUEVO: Esquema para guardar tokens en la BD
+const DeviceTokenSchema = new mongoose.Schema({
+  token: { type: String, required: true, unique: true }
+});
+const DeviceToken = mongoose.model('DeviceToken', DeviceTokenSchema);
+
+// --- RUTAS ---
 
 // Ruta para registrar un dispositivo
-app.post('/api/register-device', (req, res) => {
+app.post('/api/register-device', async (req, res) => {
   const { token } = req.body;
-  
-  if (!token) {
-    return res.status(400).json({ error: 'Token requerido' });
+  if (!token) return res.status(400).json({ error: 'Token requerido' });
+
+  try {
+    // Guardar o actualizar en MongoDB
+    await DeviceToken.findOneAndUpdate({ token }, { token }, { upsert: true, new: true });
+    const count = await DeviceToken.countDocuments();
+    console.log(`✅ Token guardado en BD. Total: ${count}`);
+    res.json({ success: true, message: 'Dispositivo registrado en BD', totalDevices: count });
+  } catch (error) {
+    console.error('Error guardando token:', error);
+    res.status(500).json({ error: 'Error interno' });
   }
-
-  deviceTokens.add(token);
-  console.log(`✅ Dispositivo registrado: ${token}`);
-  console.log(`📊 Total de dispositivos: ${deviceTokens.size}`);
-
-  res.json({
-    success: true,
-    message: 'Dispositivo registrado correctamente',
-    totalDevices: deviceTokens.size,
-  });
 });
 
-// Ruta para enviar notificaciones a todos los dispositivos
+// Ruta para enviar notificaciones
 app.post('/api/send-notification', async (req, res) => {
   const { title, body, password } = req.body;
 
-  // Verificar contraseña
-  if (password !== 'maximus2026') {
-    return res.status(401).json({ error: 'Contraseña incorrecta' });
-  }
+  if (password !== 'maximus2026') return res.status(401).json({ error: 'Contraseña incorrecta' });
+  if (!title || !body) return res.status(400).json({ error: 'Título y mensaje requeridos' });
 
-  if (!title || !body) {
-    return res.status(400).json({ error: 'Título y mensaje requeridos' });
-  }
+  try {
+    // Buscar tokens en MongoDB
+    const tokensDB = await DeviceToken.find({});
+    const tokensArray = tokensDB.map(t => t.token);
 
-  if (deviceTokens.size === 0) {
-    return res.status(400).json({ 
-      error: 'No hay dispositivos registrados',
-      devicesCount: 0 
-    });
-  }
+    if (tokensArray.length === 0) return res.status(400).json({ error: 'No hay dispositivos en BD' });
 
-  console.log(`\n📢 Enviando notificación a ${deviceTokens.size} dispositivos...`);
-  console.log(`Título: ${title}`);
-  console.log(`Mensaje: ${body}\n`);
+    console.log(`📢 Enviando a ${tokensArray.length} dispositivos...`);
 
-  // Convertir Set a Array
-  const tokensArray = Array.from(deviceTokens);
-  const messages = [];
-  const failedTokens = [];
-
-  // Preparar mensajes para Expo Push
-  tokensArray.forEach(token => {
-    messages.push({
+    const messages = tokensArray.map(token => ({
       to: token,
       sound: 'default',
       title: title,
       body: body,
-      data: { timestamp: new Date().toISOString() },
       priority: 'high',
+    }));
+
+    // Enviar a Expo
+    const response = await axios.post('https://exp.host/--/api/v2/push/send', messages, {
+      headers: { 'Accept': 'application/json', 'Content-Type': 'application/json' },
     });
-  });
 
-  // Función para dividir en chunks de 100 (Límite de Expo)
-  const chunkArray = (array, size) => {
-    const result = [];
-    for (let i = 0; i < array.length; i += size) {
-      result.push(array.slice(i, i + size));
-    }
-    return result;
-  };
-
-  const chunks = chunkArray(messages, 100);
-
-  try {
-    // Enviar cada chunk a Expo Push API
-    for (const chunk of chunks) {
-      const response = await axios.post('https://exp.host/--/api/v2/push/send', chunk, {
-        headers: {
-          'Accept': 'application/json',
-          'Accept-Encoding': 'gzip, deflate',
-          'Content-Type': 'application/json',
-        },
-        timeout: 30000,
-      });
-
-      console.log('✅ Respuesta de Expo Push API recibida.');
-
-      // CORRECCIÓN: Acceder a response.data.data (Estructura de Expo)
-      if (response.data && response.data.data && Array.isArray(response.data.data)) {
-        response.data.data.forEach((result, index) => {
-          if (result.status === 'error') {
-            // Identificar qué token falló en este chunk
-            const failedToken = chunk[index].to;
-            console.log(`⚠️ Error en token: ${failedToken} - ${result.message}`);
-            failedTokens.push({
-              token: failedToken,
-              error: result.message,
-            });
-          }
-        });
-      }
+    // Limpiar tokens inválidos
+    let failedCount = 0;
+    if (response.data?.data) {
+        for (let i = 0; i < response.data.data.length; i++) {
+            if (response.data.data[i].status === 'error') {
+                await DeviceToken.deleteOne({ token: tokensArray[i] });
+                failedCount++;
+            }
+        }
     }
 
-    // Remover tokens inválidos de la memoria
-    if (failedTokens.length > 0) {
-      console.log(`🧹 Eliminando ${failedTokens.length} tokens inválidos...`);
-      failedTokens.forEach(({ token }) => {
-        deviceTokens.delete(token);
-      });
-    }
-
-    res.json({
-      success: true,
-      message: 'Notificación enviada correctamente',
-      sentTo: deviceTokens.size,
-      failed: failedTokens.length,
-      failedTokens: failedTokens,
-    });
+    res.json({ success: true, sentTo: tokensArray.length - failedCount, failed: failedCount });
   } catch (error) {
-    console.error('❌ Error enviando notificación:', error.message);
-    res.status(500).json({
-      error: 'Error enviando notificación',
-      details: error.message,
-    });
+    console.error('❌ Error enviando:', error.message);
+    res.status(500).json({ error: 'Error enviando notificación' });
   }
 });
 
-// Ruta para obtener estadísticas
-app.get('/api/stats', (req, res) => {
-  res.json({
-    registeredDevices: deviceTokens.size,
-    devices: Array.from(deviceTokens),
-  });
+// Ruta de estadísticas
+app.get('/api/stats', async (req, res) => {
+  const count = await DeviceToken.countDocuments();
+  res.json({ registeredDevices: count });
 });
 
-// Ruta de prueba
+// Health Check
 app.get('/api/health', (req, res) => {
-  res.json({
-    status: 'ok',
-    timestamp: new Date().toISOString(),
-    registeredDevices: deviceTokens.size,
+  res.json({ 
+    status: 'ok', 
+    db: mongoose.connection.readyState === 1 ? 'connected' : 'disconnected' 
   });
 });
 
-// Iniciar servidor
-app.listen(PORT, () => {
-  console.log(`\n🚀 Servidor Maximus Gym Backend iniciado en puerto ${PORT}`);
-  console.log(`📍 URL: http://localhost:${PORT}`);
-});
+app.listen(PORT, () => console.log(`🚀 Servidor iniciado en puerto ${PORT}`));
